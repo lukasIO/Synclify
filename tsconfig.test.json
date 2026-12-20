@@ -15,6 +15,7 @@
   "include": [
     "src/lib/webrtc-call.ts",
     "src/lib/screen-share-relay.ts",
+    "src/lib/drift-correction.ts",
     "src/types/call.ts",
     "src/types/communication.ts",
     "tests/**/*.test.ts"

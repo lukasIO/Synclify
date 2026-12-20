@@ -18,6 +18,13 @@ import {
   deepQuerySelector
 } from "~/lib/video-detection"
 import { debugRoomLog } from "~/lib/debug"
+import {
+  computeDriftAdjustment,
+  projectReferenceTime,
+  DRIFT_CHECK_INTERVAL_MS,
+  RATE_EPSILON,
+  type TimelineReference
+} from "~/lib/drift-correction"
 import browser from "webextension-polyfill"
 import { io } from "socket.io-client"
 import { createPostHog } from "~/lib/posthog"
@@ -98,6 +105,12 @@ export default defineUnlistedScript(async () => {
   let connectRequestedByJoin = false
   let isExitingRoom = false
   let settings: { syncAudio: boolean } | undefined
+  let timelineRef: TimelineReference | null = null
+  let basePlaybackRate = 1
+  let driftMultiplier = 1
+  let lastAppliedRate: number | null = null
+  let driftInterval: number | null = null
+  let lastControlChangeAt = 0
   const SYNTHETIC_SUPPRESSION_MS = 400
   const JOIN_ROOM_TIMEOUT_MS = 30000
   const suppressOutboundEvents = () => {
@@ -116,6 +129,73 @@ export default defineUnlistedScript(async () => {
       typeof serverTimestamp === "number" &&
       serverTimestamp < lastAppliedRemoteEventTimestamp
     )
+  }
+
+  const anchorTimelineRef = (
+    anchoredAtLocalMs: number,
+    currentTime: number,
+    playing: boolean,
+    playbackRate: number = basePlaybackRate
+  ): TimelineReference => {
+    lastControlChangeAt = Date.now()
+    timelineRef = { anchoredAtLocalMs, currentTime, playbackRate, playing }
+    return timelineRef
+  }
+
+  const applyEffectiveRate = () => {
+    if (!video) return
+    const target = basePlaybackRate * driftMultiplier
+    if (Math.abs(video.playbackRate - target) > RATE_EPSILON) {
+      lastAppliedRate = target
+      video.playbackRate = target
+    }
+  }
+
+  const resetDriftRate = () => {
+    if (driftMultiplier === 1) return
+    driftMultiplier = 1
+    applyEffectiveRate()
+  }
+
+  const stopDriftCorrection = () => {
+    if (driftInterval !== null) {
+      window.clearInterval(driftInterval)
+      driftInterval = null
+    }
+    timelineRef = null
+    resetDriftRate()
+  }
+
+  const startDriftCorrection = () => {
+    if (driftInterval !== null) return
+    driftInterval = window.setInterval(() => {
+      if (!video || video !== boundVideo) return
+      if (
+        !timelineRef ||
+        !timelineRef.playing ||
+        video.paused ||
+        video.ended ||
+        video.seeking ||
+        video.readyState < 2
+      ) {
+        resetDriftRate()
+        return
+      }
+      const adjustment = computeDriftAdjustment(
+        video.currentTime,
+        timelineRef,
+        Date.now(),
+        lastControlChangeAt
+      )
+      if (adjustment.resyncTo !== null) {
+        // Suppressed so the synthetic seeked event is not rebroadcast.
+        suppressOutboundEvents()
+        video.currentTime = adjustment.resyncTo
+        return
+      }
+      driftMultiplier = adjustment.multiplier
+      applyEffectiveRate()
+    }, DRIFT_CHECK_INTERVAL_MS)
   }
 
   const persistState = (nextState: State) => {
@@ -320,10 +400,37 @@ export default defineUnlistedScript(async () => {
     const canControlPlayback =
       controlMode === "shared" || state?.[tabId]?.isHost
 
+    if (event.type === VIDEO_EVENTS.RATECHANGE) {
+      const currentRate = video?.playbackRate ?? 1
+      // Rate changes we applied ourselves (drift correction or a remote
+      // ratechange) must not be rebroadcast or treated as user input.
+      if (
+        lastAppliedRate !== null &&
+        Math.abs(currentRate - lastAppliedRate) < RATE_EPSILON
+      ) {
+        return
+      }
+      basePlaybackRate = currentRate
+      driftMultiplier = 1
+      lastAppliedRate = currentRate
+      if (timelineRef) {
+        anchorTimelineRef(
+          Date.now(),
+          video?.currentTime ?? 0,
+          timelineRef.playing,
+          currentRate
+        )
+      }
+    }
+
+    if (event.type !== VIDEO_EVENTS.VOLUMECHANGE) {
+      lastControlChangeAt = Date.now()
+    }
+
     if (roomCode && canControlPlayback) {
       const volumeOrRate =
         event.type === VIDEO_EVENTS.RATECHANGE
-          ? video?.playbackRate
+          ? basePlaybackRate
           : video?.volume
       socket.emit(
         SOCKET_EVENTS.VIDEO_EVENT,
@@ -332,6 +439,25 @@ export default defineUnlistedScript(async () => {
         volumeOrRate,
         video?.currentTime
       )
+
+      // The sender anchors its own reference timeline to the event it just
+      // broadcast, so the whole room converges on one projected timeline.
+      const now = Date.now()
+      switch (event.type) {
+        case VIDEO_EVENTS.PLAY:
+          anchorTimelineRef(now, video?.currentTime ?? 0, true)
+          break
+        case VIDEO_EVENTS.PAUSE:
+          anchorTimelineRef(now, video?.currentTime ?? 0, false)
+          break
+        case VIDEO_EVENTS.SEEKED:
+          anchorTimelineRef(
+            now,
+            video?.currentTime ?? 0,
+            !(video?.paused ?? true)
+          )
+          break
+      }
     }
   }
 
@@ -487,6 +613,10 @@ export default defineUnlistedScript(async () => {
       for (const event of Object.values(VIDEO_EVENTS)) {
         boundVideo.addEventListener(event, checkVideoEvent)
       }
+      basePlaybackRate = video.playbackRate || 1
+      driftMultiplier = 1
+      lastAppliedRate = null
+      startDriftCorrection()
       disconnectVideoObserver()
       browser.runtime.sendMessage({
         action: "showToast",
@@ -937,19 +1067,18 @@ export default defineUnlistedScript(async () => {
         markRemoteEventApplied(serverTimestamp)
       }
 
-      // Latency-compensated time adjustment
-      const adjustTime = (rawTime: number): number => {
-        if (!serverTimestamp) return rawTime
-        const localEventTime = serverTimestamp - estimatedClockOffsetMs
-        const elapsed = (Date.now() - localEventTime) / 1000
-        return rawTime + elapsed
-      }
+      // Local time of the sender's event; also anchors the reference timeline
+      const localEventTime =
+        typeof serverTimestamp === "number"
+          ? serverTimestamp - estimatedClockOffsetMs
+          : Date.now()
+      const rawTime = Number.parseFloat(currentTime)
 
       switch (eventType) {
         case VIDEO_EVENTS.PLAY: {
           suppressOutboundEvents()
-          const adjustedTime = adjustTime(Number.parseFloat(currentTime))
-          video.currentTime = adjustedTime
+          const ref = anchorTimelineRef(localEventTime, rawTime, true)
+          video.currentTime = projectReferenceTime(ref, Date.now())
           video.play().catch((e) => {
             console.error(e)
             if (e.name === "NotAllowedError") {
@@ -969,6 +1098,7 @@ export default defineUnlistedScript(async () => {
         }
         case VIDEO_EVENTS.PAUSE:
           suppressOutboundEvents()
+          anchorTimelineRef(localEventTime, rawTime, false)
           video.pause()
           break
         case VIDEO_EVENTS.VOLUMECHANGE:
@@ -977,15 +1107,34 @@ export default defineUnlistedScript(async () => {
           video.volume = Number.parseFloat(volumeValue)
           break
         case VIDEO_EVENTS.SEEKED: {
-          const adjustedTime = adjustTime(Number.parseFloat(currentTime))
           suppressOutboundEvents()
-          video.currentTime = adjustedTime
+          const ref = anchorTimelineRef(localEventTime, rawTime, !video.paused)
+          video.currentTime = projectReferenceTime(ref, Date.now())
           break
         }
-        case VIDEO_EVENTS.RATECHANGE:
+        case VIDEO_EVENTS.RATECHANGE: {
           suppressOutboundEvents()
-          video.playbackRate = Number.parseFloat(volumeValue)
+          basePlaybackRate = Number.parseFloat(volumeValue)
+          if (timelineRef) {
+            // Re-anchor at the rate-change moment so the timeline stays continuous
+            const projected = projectReferenceTime(timelineRef, localEventTime)
+            anchorTimelineRef(
+              localEventTime,
+              projected,
+              timelineRef.playing,
+              basePlaybackRate
+            )
+          } else {
+            anchorTimelineRef(
+              localEventTime,
+              rawTime,
+              !video.paused,
+              basePlaybackRate
+            )
+          }
+          applyEffectiveRate()
           break
+        }
       }
     }
   )
@@ -1024,6 +1173,7 @@ export default defineUnlistedScript(async () => {
             clearTabState().catch(() => {})
           }
           socket.disconnect()
+          stopDriftCorrection()
           roomCode = ""
           joinedRoom = null
           activeRoomState = null
