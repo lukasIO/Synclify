@@ -87,6 +87,13 @@ type ScreenShareCommandResponse =
   | { ok: true; state: ReturnType<CallRegistry["getState"]> }
   | { ok: false; code: CallErrorCode; message: string };
 
+type TimeBeaconPayload = {
+  roomId?: string;
+  currentTime?: number;
+  playing?: boolean;
+  playbackRate?: number;
+};
+
 // Creates a room code and checks that it's empty
 app.get("/create", (res, req) => {
   let valid = false;
@@ -504,6 +511,34 @@ io.sockets.on("connection", (socket) => {
 
   socket.on("reaction", (room, data) => {
     socket.to(room).emit("reaction", data);
+  });
+
+  socket.on("timeBeacon", (payload: TimeBeaconPayload = {}) => {
+    const room = payload.roomId?.toUpperCase();
+    const membership = socketMembership.get(socket.id);
+    if (!room || membership?.roomId !== room) return;
+    if (
+      typeof payload.currentTime !== "number" ||
+      typeof payload.playing !== "boolean" ||
+      typeof payload.playbackRate !== "number"
+    ) {
+      return;
+    }
+    socket.to(room).emit("timeBeacon", {
+      roomId: room,
+      currentTime: payload.currentTime,
+      playing: payload.playing,
+      playbackRate: payload.playbackRate,
+      fromParticipantId: membership.participantId,
+      serverTs: Date.now(),
+    });
+  });
+
+  socket.on("timeRequest", (payload: { roomId?: string } = {}) => {
+    const room = payload.roomId?.toUpperCase();
+    const membership = socketMembership.get(socket.id);
+    if (!room || membership?.roomId !== room) return;
+    socket.to(room).emit("timeRequest", { roomId: room });
   });
 
   socket.on(

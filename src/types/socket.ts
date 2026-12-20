@@ -37,6 +37,18 @@ export type RoomErrorPayload = {
   message: string
 }
 
+export type TimeBeaconPayload = {
+  roomId: string
+  currentTime: number
+  playing: boolean
+  playbackRate: number
+}
+
+export type IncomingTimeBeaconPayload = TimeBeaconPayload & {
+  fromParticipantId: string
+  serverTs: number
+}
+
 export enum SOCKET_EVENTS {
   CREATE = "create",
   JOIN = "join",
@@ -45,6 +57,8 @@ export enum SOCKET_EVENTS {
   VIDEO_EVENT = "videoEvent",
   CHAT_MESSAGE = "chatMessage",
   REACTION = "reaction",
+  TIME_BEACON = "timeBeacon",
+  TIME_REQUEST = "timeRequest",
   LEAVE = "leaveRoom",
   SYNC_PING = "syncPing",
   SYNC_PONG = "syncPong",

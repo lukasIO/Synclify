@@ -8,7 +8,9 @@ import {
   type JoinRoomPayload,
   type LeaveRoomPayload,
   type RoomErrorPayload,
-  type RoomState
+  type RoomState,
+  type TimeBeaconPayload,
+  type IncomingTimeBeaconPayload
 } from "~/types/socket"
 import type { State, TabState } from "~/types/state"
 import { VIDEO_EVENTS } from "~/types/video"
@@ -170,6 +172,12 @@ export default defineUnlistedScript(async () => {
     if (driftInterval !== null) return
     driftInterval = window.setInterval(() => {
       if (!video || video !== boundVideo) return
+      // The host is the time authority: it beacons its position and never
+      // corrects itself, everyone else converges to its beacons.
+      if (state?.[tabId]?.isHost) {
+        if (!video.paused && !video.ended) sendTimeBeacon()
+        return
+      }
       if (
         !timelineRef ||
         !timelineRef.playing ||
@@ -331,6 +339,17 @@ export default defineUnlistedScript(async () => {
     autoConnect: false,
     transports: ["websocket", "polling"]
   })
+
+  const sendTimeBeacon = () => {
+    if (!video || video !== boundVideo || !roomCode || !socket.connected) return
+    const payload: TimeBeaconPayload = {
+      roomId: roomCode,
+      currentTime: video.currentTime,
+      playing: !video.paused && !video.ended && video.readyState >= 3,
+      playbackRate: basePlaybackRate
+    }
+    socket.emit(SOCKET_EVENTS.TIME_BEACON, payload)
+  }
 
   const forwardVideoCallEvent = (event: VideoCallEvent) => {
     browser.runtime.sendMessage({
@@ -617,6 +636,9 @@ export default defineUnlistedScript(async () => {
       driftMultiplier = 1
       lastAppliedRate = null
       startDriftCorrection()
+      if (roomCode && socket.connected) {
+        socket.emit(SOCKET_EVENTS.TIME_REQUEST, { roomId: roomCode })
+      }
       disconnectVideoObserver()
       browser.runtime.sendMessage({
         action: "showToast",
@@ -828,6 +850,9 @@ export default defineUnlistedScript(async () => {
             })
             try {
               await applyRoomState(nextRoomState)
+              socket.emit(SOCKET_EVENTS.TIME_REQUEST, {
+                roomId: requestedRoomCode
+              })
               succeed({ status: MESSAGE_STATUS.SUCCESS })
             } catch (error) {
               fail(error)
@@ -1138,6 +1163,42 @@ export default defineUnlistedScript(async () => {
       }
     }
   )
+
+  socket.on(
+    SOCKET_EVENTS.TIME_BEACON,
+    (payload: IncomingTimeBeaconPayload) => {
+      if (payload.roomId !== roomCode) return
+      if (state?.[tabId]?.isHost) return
+      if (!video || video !== boundVideo) return
+      if (isStaleRemoteEvent(payload.serverTs)) return
+      markRemoteEventApplied(payload.serverTs)
+      timelineRef = {
+        anchoredAtLocalMs: payload.serverTs - estimatedClockOffsetMs,
+        currentTime: payload.currentTime,
+        playbackRate: payload.playbackRate,
+        playing: payload.playing
+      }
+      if (Math.abs(payload.playbackRate - basePlaybackRate) > RATE_EPSILON) {
+        basePlaybackRate = payload.playbackRate
+        applyEffectiveRate()
+      }
+      const adjustment = computeDriftAdjustment(
+        video.currentTime,
+        timelineRef,
+        Date.now(),
+        lastControlChangeAt
+      )
+      if (adjustment.resyncTo !== null) {
+        suppressOutboundEvents()
+        video.currentTime = adjustment.resyncTo
+      }
+    }
+  )
+
+  socket.on(SOCKET_EVENTS.TIME_REQUEST, (payload: { roomId?: string }) => {
+    if (payload.roomId !== roomCode) return
+    sendTimeBeacon()
+  })
 
   browser.runtime.onMessage.addListener(
     (
